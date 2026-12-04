@@ -16,8 +16,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable, Protocol, cast, runtime_checkable
+from typing import Protocol, cast, runtime_checkable
 
 import numpy as np
 from jax import Array, config, grad, jit, vmap
@@ -425,7 +426,7 @@ class StandardPolicy:
                 probabilities=probs,
                 symmetrize_spin=request.symmetrize_spin,
             )
-            for batch, probs in zip(batches, batch_probabilities)
+            for batch, probs in zip(batches, batch_probabilities, strict=True)
         ]
 
     def refine(
