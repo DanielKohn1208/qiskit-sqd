@@ -122,10 +122,11 @@ only-include = [
 # Deliberately ahead of requires-python.  numpy's stubs use PEP 695 "type"
 # statements, which mypy rejects unless it is analyzing as 3.12 or later.
 python_version = "3.12"
-show_error_codes = true
 warn_return_any = true
 warn_unused_configs = true
+warn_unreachable = true
 ignore_missing_imports = true
+enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
 
 [tool.pylint]
 py-version = "3.11"
