@@ -47,7 +47,7 @@ def recover_configurations(
         probabilities: A 1D array specifying a probability distribution over the bitstrings
         avg_occupancies: A length-2 tuple of arrays holding the mean occupancy of the spin-up
             and spin-down orbitals, respectively. The occupancies should be formatted as:
-            ``(array([occ_a_0, ..., occ_a_N]), array([occ_b_0, ..., occ_b_N]))``
+            ``(array([occ_a_0, ..., occ_a_{N-1}]), array([occ_b_0, ..., occ_b_{N-1}]))``
         num_elec_a: The number of spin-up electrons in the system.
         num_elec_b: The number of spin-down electrons in the system.
         rand_seed: A seed for controlling randomness
@@ -103,12 +103,18 @@ def recover_configurations_single_species(
     represented by the input ``bitstring_matrix`` into a space closer to that which supports
     the ground state.
 
+    .. note::
+
+        This function makes the assumption that ``avg_occupancies[i]`` lines up with
+        bit ``i`` counted from the right of each bitstring. Equivalently, ``avg_occupancies[N-1-i]``
+        lines up with bit ``i`` counted from the left where ``N`` is the number of spatial orbitals.
+
     Args:
         bitstring_matrix: A 2D array of ``bool`` representations of bit
             values such that each row represents a single bitstring
         probabilities: A 1D array specifying a probability distribution over the bitstrings
         avg_occupancies: A 1D array holding the mean occupancy each orbital. The occupancies
-            should be formatted as: ``array([occ_0, ..., occ_N])``
+            should be formatted as: ``array([occ_0, ..., occ_{N-1}])``
         num_elec: The number of electrons in the system.
         rand_seed: A seed for controlling randomness
 
@@ -126,7 +132,7 @@ def recover_configurations_single_species(
 
     corrected_dict: defaultdict[str, float] = defaultdict(float)
     occs_array = np.flip(avg_occupancies)
-    for bitstring, freq in zip(bitstring_matrix, probabilities):
+    for bitstring, freq in zip(bitstring_matrix, probabilities, strict=True):
         bs_corrected = _bitstring_correcting(
             bitstring,
             occs_array,

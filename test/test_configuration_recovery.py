@@ -132,7 +132,7 @@ class TestConfigurationRecovery(unittest.TestCase):
                 bs_mat, probs, occs, num_elec, rand_seed=4224
             )
             self.assertTrue((mat_rec == expected_mat).all())
-            self.assertTrue(probs_rec == np.array([1.0]).all())
+            self.assertTrue((probs_rec == np.array([1.0])).all())
         with self.subTest("Basic test. Ones to zeroes."):
             num_elec = 3
             bs_mat = np.array([[True, True, True, True]])
