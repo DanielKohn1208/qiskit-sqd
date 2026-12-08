@@ -13,7 +13,7 @@
 # Reminder: update the RST file in docs/apidocs when adding new interfaces.
 """Trim SQD, a schedule that screens more configurations than it diagonalizes.
 
-:func:`~qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian` diagonalizes each
+:func:`~qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian` diagonalizes each
 subsampled batch and keeps the best result. *Trim SQD* instead treats the batches as
 candidates to be screened: each is diagonalized, trimmed down to the configurations
 carrying the largest weight, and the survivors of all the batches are merged and
@@ -25,7 +25,7 @@ size of the merged subspace, so a set of candidates several times larger than th
 affordable subspace can be ranked for the cost of a few extra diagonalizations of that
 size.
 
-This is expressed as a :class:`~qiskit_addon_sqd.fermion.SubspacePolicy`, so it describes
+This is expressed as a :class:`~qiskit_sqd.fermion.SubspacePolicy`, so it describes
 the schedule and leaves the diagonalizations themselves to whatever ``sci_solver`` the
 caller passes.
 """
@@ -44,8 +44,20 @@ from .fermion import (
 from .subsampling import partition_subsample
 
 
+def _interleave(ranked: list[np.ndarray]) -> np.ndarray:
+    """Interleave ranked lists, keeping each string's first occurrence.
+
+    The first string of every list comes first, then the second of every list, and so on.
+    So any prefix holds the top strings of every list, and a string in several lists sits
+    at its earliest position.
+    """
+    positions = np.concatenate([np.arange(len(r)) for r in ranked])
+    order = np.argsort(positions, kind="stable")  # ties keep batch order
+    return _unique_with_order_preserved(np.concatenate(ranked)[order])
+
+
 class TrimPolicy:
-    """A :class:`~qiskit_addon_sqd.fermion.SubspacePolicy` that screens disjoint batches.
+    """A :class:`~qiskit_sqd.fermion.SubspacePolicy` that screens disjoint batches.
 
     Each iteration diagonalizes every batch, keeps the highest-weight CI strings of each,
     merges them, and performs one further diagonalization over the merged subspace. That
@@ -53,7 +65,7 @@ class TrimPolicy:
     seed the next one.
 
     Pass an instance as the ``policy`` argument of
-    :func:`~qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian`::
+    :func:`~qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian`::
 
         result = diagonalize_fermionic_hamiltonian(
             hcore,
@@ -75,6 +87,9 @@ class TrimPolicy:
     independently would overlap heavily, which shrinks the pool of distinct candidates and
     gives a bitstring appearing in several batches several chances to survive the trim.
     Because that follows from what this schedule does, it is not something to configure.
+    It also means that every batch needs a bitstring of its own, so there must be at least
+    ``num_batches`` bitstrings to divide; with fewer, this policy raises ``ValueError``
+    rather than diagonalize a batch that has nothing to screen.
 
     What this makes disjoint is the configurations. The per-spin CI string arrays derived
     from them can still share strings between batches, since two configurations may agree
@@ -85,7 +100,7 @@ class TrimPolicy:
         spin-beta CI string array, so trimming to a given number of *configurations*
         retains close to that many strings in each spin sector, whose product is larger.
         ``max_strings_per_trim`` and ``max_carryover`` bound the strings per sector, and the ``max_dim`` argument of
-        :func:`~qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian` bounds the
+        :func:`~qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian` bounds the
         subspace that the next iteration builds from them.
 
     Note:
@@ -113,7 +128,7 @@ class TrimPolicy:
         *screening* trims shrink each batch of the first round, once per batch; the
         *carryover* trim shrinks the merged subspace to what seeds the next iteration. The
         carryover applies the same amplitude cutoff as
-        :class:`~qiskit_addon_sqd.fermion.StandardPolicy`, then a fraction of what survives
+        :class:`~qiskit_sqd.fermion.StandardPolicy`, then a fraction of what survives
         it.
 
         Args:
@@ -122,7 +137,7 @@ class TrimPolicy:
                 amplitude over the other spin sector.
             carryover_threshold: Amplitude cutoff for the CI strings that seed the next
                 iteration, applied exactly as
-                :class:`~qiskit_addon_sqd.fermion.StandardPolicy` applies it, with the same
+                :class:`~qiskit_sqd.fermion.StandardPolicy` applies it, with the same
                 default. This bounds the weight discarded rather than the number of strings
                 kept.
             carryover_ratio: The fraction of the strings surviving ``carryover_threshold``
@@ -145,7 +160,7 @@ class TrimPolicy:
                 contributions are merged, so the merged subspace can hold up to
                 ``num_batches`` times as many strings per sector -- in practice close to
                 that, since the batches have little in common. The ``max_dim`` argument of
-                :func:`~qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian` is what
+                :func:`~qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian` is what
                 bounds a subspace.
             max_carryover: Ceiling on the number of CI strings, per spin sector, that seed
                 the next iteration, applied together with ``carryover_ratio`` to the
@@ -155,7 +170,7 @@ class TrimPolicy:
 
         Note:
             Neither ceiling constrains a solver that selects its own carryover through
-            :attr:`~qiskit_addon_sqd.fermion.SCIResult.carryover`, whose selection is used
+            :attr:`~qiskit_sqd.fermion.SCIResult.carryover`, whose selection is used
             as given.
 
         Raises:
@@ -197,15 +212,9 @@ class TrimPolicy:
             )
             kept_a.append(strings_a)
             kept_b.append(strings_b)
-        # Merge with the order preserved, not by sorting: the batches were each ranked by
-        # weight, and a string ranked highly by its own batch has to stay early, since that
-        # is what a later truncation to max_dim keeps.
-        return [
-            (
-                _unique_with_order_preserved(np.concatenate(kept_a)),
-                _unique_with_order_preserved(np.concatenate(kept_b)),
-            )
-        ]
+        # A later truncation to max_dim keeps a prefix, so the batches are interleaved:
+        # any prefix then holds the top strings of every batch.
+        return [(_interleave(kept_a), _interleave(kept_b))]
 
     def select_result(self, results: list[SCIResult]) -> SCIResult:
         """Report the merged diagonalization, which is the only result of the last round."""
@@ -218,7 +227,7 @@ class TrimPolicy:
         """Carry over the highest-weight CI strings of the merged diagonalization.
 
         The amplitude cutoff is applied exactly as
-        :class:`~qiskit_addon_sqd.fermion.StandardPolicy` applies it, with the same default,
+        :class:`~qiskit_sqd.fermion.StandardPolicy` applies it, with the same default,
         and ``carryover_ratio`` and ``max_carryover`` then bound the count, which the cutoff
         alone does not. The treatment of ``symmetrize_spin`` is the same too: it ranks the
         two sectors together before merging them.
@@ -232,13 +241,37 @@ class TrimPolicy:
         )
 
     def prepare_subspaces(self, request: SubspaceRequest) -> list[tuple[np.ndarray, np.ndarray]]:
-        """Divide one pool of bitstrings among the batches, so that they are disjoint."""
-        batches = partition_subsample(
+        """Divide one pool of bitstrings among the batches, so that they are disjoint.
+
+        Raises:
+            ValueError: There are fewer bitstrings than ``num_batches``, so some batch
+                would hold none. Such a batch offers no candidates to screen, and on the
+                first iteration, before there is any carryover, its subspace would have
+                no strings at all.
+        """
+        num_bitstrings = len(request.bitstrings)
+        if num_bitstrings < request.num_batches:
+            message = (
+                "TrimPolicy divides the bitstrings among num_batches disjoint batches, so "
+                "it needs at least one bitstring per batch, but iteration "
+                f"{request.iteration} has {num_bitstrings} bitstrings to divide among "
+                f"num_batches={request.num_batches}."
+            )
+            # With no bitstrings at all, no num_batches and no other policy would help:
+            # the samples themselves are missing, so suggest neither.
+            if num_bitstrings:
+                message += (
+                    f" Lower num_batches to at most {num_bitstrings}, or use "
+                    "StandardPolicy, which draws each batch independently."
+                )
+            raise ValueError(message)
+        batches, batch_probabilities = partition_subsample(
             request.bitstrings,
             request.probabilities,
             samples_per_batch=request.samples_per_batch,
             num_batches=request.num_batches,
             rand_seed=request.rng,
+            return_probabilities=True,
         )
         return [
             batch_to_ci_strings(
@@ -246,7 +279,8 @@ class TrimPolicy:
                 request.norb,
                 request.carryover_strings_a,
                 request.carryover_strings_b,
+                probabilities=probs,
                 symmetrize_spin=request.symmetrize_spin,
             )
-            for batch in batches
+            for batch, probs in zip(batches, batch_probabilities, strict=True)
         ]

@@ -16,13 +16,13 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable, Protocol, cast, runtime_checkable
+from typing import Protocol, cast, runtime_checkable
 
 import numpy as np
-from jax import Array, config, grad, jit, vmap
+from jax import Array, config, jit, vmap
 from jax import numpy as jnp
-from jax.scipy.linalg import expm
 from pyscf import fci
 from pyscf.fci.selected_ci import (
     _as_SCIvector,
@@ -33,26 +33,13 @@ from pyscf.fci.selected_ci import (
     spin_square,
 )
 from qiskit.primitives import BitArray
-from qiskit.utils.deprecation import deprecate_func
-from scipy import linalg as LA
 
 from .configuration_recovery import recover_configurations
 from .counts import bit_array_to_arrays, bitstring_matrix_to_integers
-from .processes import broadcast, is_control_process
+from .processes import run_on_control_process
 from .subsampling import postselect_by_hamming_right_and_left, subsample
 
 config.update("jax_enable_x64", True)  # To deal with large integers
-
-_ORBITAL_OPTIMIZATION_DEPRECATION = dict(
-    since="0.13.0",
-    package_name="qiskit-addon-sqd",
-    removal_timeline="no earlier than v0.15.0",
-    additional_msg=(
-        "Orbital optimization is now supported by the ffsim package. See "
-        "https://quantum.cloud.ibm.com/docs/addons/qiskit-addon-sqd/guides/optimize-orbitals "
-        "for a guide on how to optimize the Hamiltonian basis with ffsim."
-    ),
-)
 
 
 @dataclass(frozen=True)
@@ -125,12 +112,12 @@ class SCIState:
         sci_vector = _as_SCIvector(self.amplitudes, (self.ci_strs_a, self.ci_strs_b))
         if rank == 1:
             if spin_summed:
-                return make_rdm1(sci_vector, self.norb, self.nelec)  # type: ignore
-            return make_rdm1s(sci_vector, self.norb, self.nelec)  # type: ignore
+                return make_rdm1(sci_vector, self.norb, self.nelec)  # type: ignore[no-any-return]
+            return make_rdm1s(sci_vector, self.norb, self.nelec)  # type: ignore[no-any-return]
         if rank == 2:
             if spin_summed:
-                return make_rdm2(sci_vector, self.norb, self.nelec)  # type: ignore
-            return make_rdm2s(sci_vector, self.norb, self.nelec)  # type: ignore
+                return make_rdm2(sci_vector, self.norb, self.nelec)  # type: ignore[no-any-return]
+            return make_rdm2s(sci_vector, self.norb, self.nelec)  # type: ignore[no-any-return]
         raise NotImplementedError(
             f"Computing the rank {rank} reduced density matrix is currently not supported."
         )
@@ -306,7 +293,7 @@ class SubspacePolicy(Protocol):
     Pass an implementation as the ``policy`` argument of
     :func:`diagonalize_fermionic_hamiltonian`. The default,
     :class:`StandardPolicy`, diagonalizes the subsampled batches and keeps the best
-    result. :class:`~qiskit_addon_sqd.trim.TrimPolicy` screens the batches and
+    result. :class:`~qiskit_sqd.trim.TrimPolicy` screens the batches and
     diagonalizes their merged survivors.
 
     A policy chooses *which strings* a subspace holds. The constraints on the *shape* of
@@ -324,8 +311,8 @@ class SubspacePolicy(Protocol):
         process enters together, **a policy runs on the control process alone** and its
         return values are broadcast to the others, so those return values must be
         picklable. A policy must therefore not call
-        :func:`qiskit_addon_sqd.processes.broadcast`,
-        :func:`~qiskit_addon_sqd.processes.barrier`, or any other collective operation:
+        :func:`qiskit_sqd.processes.broadcast`,
+        :func:`~qiskit_sqd.processes.barrier`, or any other collective operation:
         the other processes are not executing it, and the call would hang.
     """
 
@@ -408,12 +395,13 @@ class StandardPolicy:
 
     def prepare_subspaces(self, request: SubspaceRequest) -> list[tuple[np.ndarray, np.ndarray]]:
         """Subsample the batches independently and build a subspace from each."""
-        batches = subsample(
+        batches, batch_probabilities = subsample(
             request.bitstrings,
             request.probabilities,
             samples_per_batch=request.samples_per_batch,
             num_batches=request.num_batches,
             rand_seed=request.rng,
+            return_probabilities=True,
         )
         return [
             batch_to_ci_strings(
@@ -421,9 +409,10 @@ class StandardPolicy:
                 request.norb,
                 request.carryover_strings_a,
                 request.carryover_strings_b,
+                probabilities=probs,
                 symmetrize_spin=request.symmetrize_spin,
             )
-            for batch in batches
+            for batch, probs in zip(batches, batch_probabilities, strict=True)
         ]
 
     def refine(
@@ -512,7 +501,14 @@ def diagonalize_fermionic_hamiltonian(
               and spin-beta CI strings whose Cartesian product give the basis of the
               subspace in which to perform a diagonalization. Every subspace of an
               iteration is passed in a single call, so that a solver may diagonalize
-              them concurrently rather than one after another.
+              them concurrently rather than one after another. Both arrays are sorted
+              in ascending order, so a solver may rely on that ordering when mapping
+              amplitudes back to determinants. Each CI string is a bitmask over the
+              spatial orbitals of one spin species: ``numpy`` ``int64`` below 64
+              orbitals, and an object array of Python ints from 64 on, where a string
+              no longer fits a signed 64-bit integer. A solver that narrows these back
+              to fixed-width integers imposes an orbital ceiling, which this function
+              does not check. See the note on solver width limits below.
             - One-body tensor of the Hamiltonian.
             - Two-body tensor of the Hamiltonian.
             - The number of spatial orbitals.
@@ -527,7 +523,7 @@ def diagonalize_fermionic_hamiltonian(
             :attr:`SCIResult.carryover`, in which case they are used in place of the
             ones this function would select using ``carryover_threshold``. Such a solver
             may leave :attr:`SCIResult.sci_state` as ``None``, so that it never has to
-            return the eigenvector. :class:`~qiskit_addon_sqd.trim.TrimPolicy` does
+            return the eigenvector. :class:`~qiskit_sqd.trim.TrimPolicy` does
             both.
 
             A solver may also return fewer results than it was given subspaces, which is
@@ -543,7 +539,7 @@ def diagonalize_fermionic_hamiltonian(
 
             Defaults to :class:`StandardPolicy`, which diagonalizes the subsampled
             batches and keeps the best result.
-            :class:`~qiskit_addon_sqd.trim.TrimPolicy` screens the batches instead and
+            :class:`~qiskit_sqd.trim.TrimPolicy` screens the batches instead and
             diagonalizes their merged survivors.
 
             A policy returns the
@@ -615,6 +611,7 @@ def diagonalize_fermionic_hamiltonian(
           diagonalization results, and checking convergence) have no distributed
           implementation and are performed on the control process alone.
         - The ``callback``, if provided, is invoked on the control process only.
+          An exception it raises is raised on every process.
         - The return value is the same on every process: the final result is
           broadcast from the control process to all ranks.
         - Only the results that a collective ``sci_solver`` returns on the control
@@ -649,13 +646,13 @@ def diagonalize_fermionic_hamiltonian(
         and nothing in its interface describes them. An implementation that does
         divide them is responsible for confining its collective operations to the
         group that is performing a given diagonalization, and must not use
-        :func:`qiskit_addon_sqd.processes.broadcast` or
-        :func:`qiskit_addon_sqd.processes.barrier` for that purpose, as those
+        :func:`qiskit_sqd.processes.broadcast` or
+        :func:`qiskit_sqd.processes.barrier` for that purpose, as those
         operate over every process rather than over a group.
 
         How many times per iteration the solver is called, and with how many
         subspaces, is determined by ``policy``. With
-        :class:`~qiskit_addon_sqd.trim.TrimPolicy`, for instance, it is called twice:
+        :class:`~qiskit_sqd.trim.TrimPolicy`, for instance, it is called twice:
         once with every batch, and once with the single merged subspace. A solver that
         divides the processes therefore needs only one such division, which it can build
         on the first call and reuse, rather than rebuilding it every time. Note also that
@@ -664,6 +661,18 @@ def diagonalize_fermionic_hamiltonian(
         itself a collective operation: every process must take part and agree on how the
         division is made. A solver may safely base that decision on the number of
         subspaces it received, but not on anything that could differ between processes.
+
+    Note:
+        The number of spatial orbitals this function supports is set by the
+        ``sci_solver`` in use. This function imposes no ceiling of its own, since it
+        handles the CI strings at any width.
+
+        The default solver uses PySCF, which stores each CI string in a signed 64-bit
+        integer. It therefore supports at most 63 spatial orbitals.
+
+        A ceiling may sit in a solver's Python layer or in the engine behind it, and
+        an engine's is often a compile-time constant that differs between builds. For
+        a system near one, check the installed build.
     """
     if max_iterations < 1:
         raise ValueError("Maximum number of iterations must be at least 1.")
@@ -747,6 +756,26 @@ def diagonalize_fermionic_hamiltonian(
         rng=rng,
     )
 
+    # Reject a bit array with no usable samples here, on every process, rather than
+    # inside the loop on the control process alone. The check depends only on the
+    # arguments, so every process raises it natively, with its own traceback, as it
+    # would serially. Given initial_occupancies, even the first iteration recovers
+    # configurations, which corrects every sample to the target Hamming weights, so
+    # there is nothing to check.
+    if initial_occupancies is None:
+        postselected, _ = postselect_by_hamming_right_and_left(
+            raw_bitstrings,
+            raw_probs,
+            hamming_right=n_alpha,
+            hamming_left=n_beta,
+        )
+        if not postselected.size:
+            raise ValueError(
+                "The input bit array did not contain any valid bitstrings. "
+                "Either pass a bit array that contains at least one valid bitstring "
+                "(with the correct right and left Hamming weights), or specify a value for initial_occupancies."
+            )
+
     # Run configuration recovery loop
     #
     # In distributed (SPMD) mode, the control process orchestrates the loop and
@@ -755,30 +784,18 @@ def diagonalize_fermionic_hamiltonian(
     for iteration in range(max_iterations):
         # Ask the policy for the subspaces to diagonalize, and enforce the caller's
         # constraints on their shape. The policy has no distributed implementation, so
-        # only the control process runs it; the result is then broadcast to all ranks for
-        # the MPI collective operations in sci_solver.
-        if is_control_process():
-            bitstrings, probs = _recover_or_postselect(config, current_occupancies)
-            request = SubspaceRequest(
-                bitstrings=bitstrings,
-                probabilities=probs,
-                carryover_strings_a=carryover_strings_a,
-                carryover_strings_b=carryover_strings_b,
-                norb=norb,
-                nelec=nelec,
-                samples_per_batch=samples_per_batch,
-                num_batches=num_batches,
-                rng=rng,
-                iteration=iteration,
-                symmetrize_spin=symmetrize_spin,
-            )
-            ci_strings = [
-                _apply_shape_constraints(config, strs_a, strs_b)
-                for strs_a, strs_b in policy.prepare_subspaces(request)
-            ]
-        else:
-            ci_strings = None
-        ci_strings = broadcast(ci_strings, root=0)
+        # only the control process runs it; the result reaches all ranks for the MPI
+        # collective operations in sci_solver.
+        ci_strings = run_on_control_process(
+            _prepare_subspaces,
+            config,
+            policy,
+            current_occupancies,
+            carryover_strings_a,
+            carryover_strings_b,
+            nelec,
+            iteration,
+        )
 
         # Run the diagonalizations, one round at a time. Every process enters this loop
         # and must agree on how many times, because sci_solver is collective. Only the
@@ -787,16 +804,8 @@ def diagonalize_fermionic_hamiltonian(
         # locally would let one rank enter a collective the others had left.
         for round_index in range(_MAX_ROUNDS):
             results = sci_solver(ci_strings, one_body_tensor, two_body_tensor, norb, nelec)
-            if is_control_process():
-                refined = policy.refine(results, round_index)
-                if refined is not None:
-                    refined = [
-                        _apply_shape_constraints(config, strs_a, strs_b)
-                        for strs_a, strs_b in refined
-                    ]
-            else:
-                refined = None
-            refined = broadcast(refined, root=0)
+
+            refined = run_on_control_process(_refine, config, policy, results, round_index)
             if refined is None:
                 break
             ci_strings = refined
@@ -809,24 +818,21 @@ def diagonalize_fermionic_hamiltonian(
             )
 
         # Call callback function if provided (only on the control process)
-        if callback is not None and is_control_process():
-            callback(results)
+        if callback is not None:
+            run_on_control_process(_run_callback, callback, results)
 
         # Process results: update best result, check convergence, compute
         # carryover. This has no distributed implementation, so only the control
-        # process performs it; the resulting state is then broadcast to all ranks.
-        if is_control_process():
-            state = _process_sci_results(
-                config,
-                policy,
-                results,
-                best_result,
-                current_result,
-                current_occupancies,
-            )
-        else:
-            state = None
-        state = broadcast(state, root=0)
+        # process performs it; the resulting state reaches all ranks.
+        state = run_on_control_process(
+            _process_sci_results,
+            config,
+            policy,
+            results,
+            best_result,
+            current_result,
+            current_occupancies,
+        )
 
         best_result = state.best_result
         if state.converged:
@@ -847,6 +853,59 @@ def _unique_with_order_preserved(vals: np.ndarray) -> np.ndarray:
     return vals[indices]
 
 
+def _prepare_subspaces(
+    config: _LoopConfig,
+    policy: SubspacePolicy,
+    current_occupancies: tuple[np.ndarray, np.ndarray] | None,
+    carryover_strings_a: np.ndarray,
+    carryover_strings_b: np.ndarray,
+    nelec: tuple[int, int],
+    iteration: int,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Ask the policy for an iteration's subspaces, with the caller's shape constraints."""
+    bitstrings, probs = _recover_or_postselect(config, current_occupancies)
+    request = SubspaceRequest(
+        bitstrings=bitstrings,
+        probabilities=probs,
+        carryover_strings_a=carryover_strings_a,
+        carryover_strings_b=carryover_strings_b,
+        norb=config.norb,
+        nelec=nelec,
+        samples_per_batch=config.samples_per_batch,
+        num_batches=config.num_batches,
+        rng=config.rng,
+        iteration=iteration,
+        symmetrize_spin=config.symmetrize_spin,
+    )
+    return [
+        _apply_shape_constraints(config, strs_a, strs_b)
+        for strs_a, strs_b in policy.prepare_subspaces(request)
+    ]
+
+
+def _refine(
+    config: _LoopConfig,
+    policy: SubspacePolicy,
+    results: list[SCIResult],
+    round_index: int,
+) -> list[tuple[np.ndarray, np.ndarray]] | None:
+    """Ask the policy for another round's subspaces, or None to stop."""
+    refined = policy.refine(results, round_index)
+    if refined is None:
+        return None
+    return [_apply_shape_constraints(config, strs_a, strs_b) for strs_a, strs_b in refined]
+
+
+def _run_callback(callback: Callable[[list[SCIResult]], None], results: list[SCIResult]) -> None:
+    """Call the callback, discarding its return value so that it is not broadcast.
+
+    The callback is annotated to return ``None``, but nothing enforces it. Were its return
+    value broadcast, one that cannot be pickled would turn a working callback into an
+    error.
+    """
+    callback(results)
+
+
 def _recover_or_postselect(
     config: _LoopConfig,
     current_occupancies: tuple[np.ndarray, np.ndarray] | None,
@@ -865,12 +924,8 @@ def _recover_or_postselect(
             hamming_right=config.n_alpha,
             hamming_left=config.n_beta,
         )
-        if not bitstrings.size:
-            raise ValueError(
-                "The input bit array did not contain any valid bitstrings. "
-                "Either pass a bit array that contains at least one valid bitstring "
-                "(with the correct right and left Hamming weights), or specify a value for initial_occupancies."
-            )
+        # Never empty: diagonalize_fermionic_hamiltonian rejects that case up front,
+        # and current_occupancies is set by every iteration after the first.
     else:
         # If we do have average orbital occupancy information, use it to refine the
         # full set of noisy configurations
@@ -891,13 +946,15 @@ def batch_to_ci_strings(
     carryover_strings_a: np.ndarray | None = None,
     carryover_strings_b: np.ndarray | None = None,
     *,
+    probabilities: np.ndarray | None = None,
     symmetrize_spin: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Convert a batch of bitstrings into a pair of per-spin CI string arrays.
 
-    The strings of each spin sector are returned in descending order of the number of
-    times they were sampled, with any carryover strings ahead of them. That order is
-    what a later truncation to a maximum dimension keeps, so it matters.
+    The strings of each spin sector are returned in descending order of their marginal
+    weight (by summed pool probability, or sample occurrence count when unweighted), with
+    any carryover strings ahead of them. That order is what a later truncation to a
+    maximum dimension keeps, so it matters.
 
     This is the step a subspace policy needs in order to turn subsampled bitstrings into
     a subspace, and it is exposed so that a policy does not have to reimplement it.
@@ -911,6 +968,11 @@ def batch_to_ci_strings(
             in the order they should be kept. Defaults to none.
         carryover_strings_b: The same for spin beta. When ``symmetrize_spin`` is set,
             this is ignored, since the two sectors hold the same strings.
+        probabilities: A 1D array of probabilities or weights for each bitstring in
+            ``batch``, corresponding to their probabilities from the full sampled pool or
+            distribution (unnormalized within the batch). When omitted, each bitstring in
+            ``batch`` is given equal weight (ranking by the number of occurrences of each
+            single-spin string across the batch rows).
         symmetrize_spin: Whether to merge the two spin sectors into a single list of
             strings, used for both. The merge happens before the strings are ranked, so
             that the ranking is over both sectors at once rather than within each.
@@ -919,6 +981,14 @@ def batch_to_ci_strings(
         The spin-alpha and spin-beta CI string arrays. When ``symmetrize_spin`` is set,
         the two are the same array.
     """
+    if probabilities is not None:
+        probabilities = np.asarray(probabilities)
+        if probabilities.shape != (batch.shape[0],):
+            raise ValueError(
+                f"The number of probabilities ({len(probabilities)}) must match "
+                f"the number of bitstrings in batch ({batch.shape[0]})."
+            )
+
     # Get the single-spin bitstrings.
     samples_a = bitstring_matrix_to_integers(batch[:, norb:])
     samples_b = bitstring_matrix_to_integers(batch[:, :norb])
@@ -931,19 +1001,28 @@ def batch_to_ci_strings(
     if symmetrize_spin:
         # Merge the spin sectors before counting so that a string sampled in both
         # sectors is ranked by its combined marginal probability.
-        samples, counts = np.unique(np.concatenate((samples_a, samples_b)), return_counts=True)
+        samples = np.concatenate((samples_a, samples_b))
+        weights_concat = (
+            np.concatenate((probabilities, probabilities)) if probabilities is not None else None
+        )
+        unique_s, inverse_s = np.unique(samples, return_inverse=True)
+        weights_s = np.bincount(inverse_s, weights=weights_concat)
         # Sort the single-spin bitstrings in descending order by marginal probability.
-        samples = samples[np.argsort(-counts, kind="stable")]
+        sorted_s = unique_s[np.argsort(-weights_s, kind="stable")]
         # Note that in this case, carryover_strings_a and carryover_strings_b are equal.
-        strs_a = strs_b = np.concatenate((carryover_strings_a, samples))
+        strs_a = strs_b = np.concatenate((carryover_strings_a, sorted_s))
     else:
-        samples_a, counts_a = np.unique(samples_a, return_counts=True)
-        samples_b, counts_b = np.unique(samples_b, return_counts=True)
+        unique_a, inverse_a = np.unique(samples_a, return_inverse=True)
+        weights_a = np.bincount(inverse_a, weights=probabilities)
         # Sort the single-spin bitstrings in descending order by marginal probability.
-        samples_a = samples_a[np.argsort(-counts_a, kind="stable")]
-        samples_b = samples_b[np.argsort(-counts_b, kind="stable")]
-        strs_a = np.concatenate((carryover_strings_a, samples_a))
-        strs_b = np.concatenate((carryover_strings_b, samples_b))
+        sorted_a = unique_a[np.argsort(-weights_a, kind="stable")]
+
+        unique_b, inverse_b = np.unique(samples_b, return_inverse=True)
+        weights_b = np.bincount(inverse_b, weights=probabilities)
+        sorted_b = unique_b[np.argsort(-weights_b, kind="stable")]
+
+        strs_a = np.concatenate((carryover_strings_a, sorted_a))
+        strs_b = np.concatenate((carryover_strings_b, sorted_b))
     return strs_a, strs_b
 
 
@@ -970,6 +1049,8 @@ def _apply_shape_constraints(
         # Truncate bitstrings to the maximum dimension.
         strs_a = _unique_with_order_preserved(strs_a)[: config.max_dim_a]
         strs_b = _unique_with_order_preserved(strs_b)[: config.max_dim_b]
+    # Sorted order is part of the sci_solver contract. PySCF's selected_ci locates
+    # excitations by binary search, and gives a wrong energy without it.
     strs_a = np.sort(strs_a)
     strs_b = np.sort(strs_b)
     return strs_a, strs_b
@@ -1002,7 +1083,7 @@ def _process_sci_results(
         and abs(current_result.energy - best_result_in_batch.energy) < config.energy_tol
         and np.linalg.norm(
             # Reason for type: ignore: mypy thinks current_occupancies can be None
-            np.ravel(current_occupancies) - np.ravel(best_result_in_batch.orbital_occupancies),  # type: ignore
+            np.ravel(current_occupancies) - np.ravel(best_result_in_batch.orbital_occupancies),  # type: ignore[arg-type]
             ord=np.inf,
         )
         < config.occupancies_tol
@@ -1253,10 +1334,14 @@ def solve_sci_batch(
     Args:
         ci_strings: List of pairs (strings_a, strings_b) of arrays of spin-alpha CI
             strings and spin-beta CI strings whose Cartesian product give the basis of
-            the subspace in which to perform a diagonalization.
+            the subspace in which to perform a diagonalization. Both arrays in each
+            pair must be sorted in ascending order. The underlying PySCF solver
+            locates excitations by binary search, so unsorted strings yield a wrong
+            energy rather than an error.
         one_body_tensor: The one-body tensor of the Hamiltonian.
         two_body_tensor: The two-body tensor of the Hamiltonian.
-        norb: The number of spatial orbitals.
+        norb: The number of spatial orbitals. PySCF stores CI strings in signed 64-bit
+            integers, so at most 63 spatial orbitals are supported.
         nelec: The numbers of alpha and beta electrons.
         spin_sq: Target value for the total spin squared for the ground state.
             If ``None``, no spin will be imposed.
@@ -1264,6 +1349,9 @@ def solve_sci_batch(
 
     Returns:
         The results of the diagonalizations in the subspaces given by ci_strings.
+
+    Raises:
+        ValueError: A subspace has no spin-alpha or no spin-beta CI strings.
     """
     return [
         solve_sci(
@@ -1294,10 +1382,14 @@ def solve_sci(
     Args:
         ci_strings: Pair (strings_a, strings_b) of arrays of spin-alpha CI
             strings and spin-beta CI strings whose Cartesian product give the basis of
-            the subspace in which to perform a diagonalization.
+            the subspace in which to perform a diagonalization. Both arrays must be
+            sorted in ascending order. The underlying PySCF solver locates excitations
+            by binary search, so unsorted strings yield a wrong energy rather than an
+            error.
         one_body_tensor: The one-body tensor of the Hamiltonian.
         two_body_tensor: The two-body tensor of the Hamiltonian.
-        norb: The number of spatial orbitals.
+        norb: The number of spatial orbitals. PySCF stores CI strings in signed 64-bit
+            integers, so at most 63 spatial orbitals are supported.
         nelec: The numbers of alpha and beta electrons.
         spin_sq: Target value for the total spin squared for the ground state.
             If ``None``, no spin will be imposed.
@@ -1305,7 +1397,16 @@ def solve_sci(
 
     Returns:
         The diagonalization result.
+
+    Raises:
+        ValueError: The subspace has no spin-alpha or no spin-beta CI strings.
     """
+    strings_a, strings_b = ci_strings
+    if not len(strings_a) or not len(strings_b):
+        raise ValueError(
+            "Cannot diagonalize in an empty subspace: got "
+            f"{len(strings_a)} spin-alpha and {len(strings_b)} spin-beta CI strings."
+        )
     norb, _ = one_body_tensor.shape
 
     myci = fci.selected_ci.SelectedCI()
@@ -1443,162 +1544,6 @@ def solve_fermion(
     return e_sci, sci_state, avg_occupancy, spin_squared
 
 
-@deprecate_func(**_ORBITAL_OPTIMIZATION_DEPRECATION)
-def optimize_orbitals(
-    bitstring_matrix: tuple[np.ndarray, np.ndarray] | np.ndarray,
-    /,
-    hcore: np.ndarray,
-    eri: np.ndarray,
-    k_flat: np.ndarray,
-    *,
-    open_shell: bool = False,
-    spin_sq: float = 0.0,
-    num_iters: int = 10,
-    num_steps_grad: int = 10_000,
-    learning_rate: float = 0.01,
-    **kwargs,
-) -> tuple[float, np.ndarray, tuple[np.ndarray, np.ndarray]]:
-    """Optimize orbitals to produce a minimal ground state.
-
-    The process involves iterating over 3 steps:
-
-    For ``num_iters`` iterations:
-        - Rotate the integrals with respect to the parameters, ``k_flat``
-        - Diagonalize and approximate the groundstate energy and wavefunction amplitudes
-        - Optimize ``k_flat`` using gradient descent and the wavefunction
-          amplitudes found in Step 2
-
-    Refer to `Sec. II A 4 <https://arxiv.org/pdf/2405.05068>`_ for more detailed
-    discussion on this orbital optimization technique.
-
-    Args:
-        bitstring_matrix: A set of configurations defining the subspace onto which the Hamiltonian
-            will be projected and diagonalized.
-
-            This may be specified in two ways:
-
-            - Bitstring matrix: A 2D ``numpy.ndarray`` of ``bool`` values, where each row represents a bitstring.
-              The spin-up configurations should occupy column indices ``(N, N/2]``, and the spin-down configurations
-              should occupy column indices ``(N/2, 0]``, where ``N`` is the number of qubits.
-
-            - CI strings: A tuple of two sequences containing integer representations of spin-up and spin-down
-              determinants, respectively. The expected format is ``([a_str_0, ..., a_str_N], [b_str_0, ..., b_str_M])``.
-
-        hcore: Core Hamiltonian matrix representing single-electron integrals
-        eri: Electronic repulsion integrals representing two-electron integrals
-        k_flat: 1D array defining the orbital transform, ``K``. The array should specify the upper
-            triangle of the anti-symmetric transform operator in row-major order, excluding the diagonal.
-        open_shell: A flag specifying whether configurations from the left and right
-            halves of the bitstrings should be kept separate. If ``False``, CI strings
-            from the left and right halves of the bitstrings are combined into a single
-            set of unique configurations and used for both the alpha and beta subspaces.
-        spin_sq: Target value for the total spin squared for the ground state
-        num_iters: The number of iterations of orbital optimization to perform
-        num_steps_grad: The number of steps of gradient descent to perform
-            during each optimization iteration
-        learning_rate: The learning rate to use during gradient descent
-        **kwargs: Keyword arguments to pass to `pyscf.fci.selected_ci.kernel_fixed_space <https://pyscf.org/pyscf_api_docs/pyscf.fci.html#pyscf.fci.selected_ci.kernel_fixed_space>`_
-
-    Returns:
-        - The groundstate energy found during the last optimization iteration
-        - An optimized 1D array defining the orbital transform
-        - Tuple containing orbital occupancies for spin-up and spin-down orbitals. Formatted as: ``(array([occ_a_0, ..., occ_a_N]), array([occ_b_0, ..., occ_b_N]))``
-
-    """
-    norb = hcore.shape[0]
-    num_params = (norb**2 - norb) // 2
-    if len(k_flat) != num_params:
-        raise ValueError(
-            f"k_flat must specify the upper triangle of the transform matrix. k_flat length is {len(k_flat)}. "
-            f"Expected {num_params}."
-        )
-    if isinstance(bitstring_matrix, tuple):
-        ci_strs = bitstring_matrix
-    else:
-        ci_strs = bitstring_matrix_to_ci_strs(bitstring_matrix, open_shell=open_shell)
-    ci_strs = _check_ci_strs(ci_strs)
-
-    num_up = format(ci_strs[0][0], "b").count("1")
-    num_dn = format(ci_strs[1][0], "b").count("1")
-
-    # TODO: Need metadata showing the optimization history
-    ## hcore and eri in physicist ordering
-    k_flat = k_flat.copy()
-    eri_phys = np.asarray(eri.transpose(0, 2, 3, 1), order="C")  # physicist ordering
-    for _ in range(num_iters):
-        # Rotate integrals
-        hcore_rot, eri_rot = rotate_integrals(hcore, eri_phys, k_flat)
-        eri_rot_chem = np.asarray(eri_rot.transpose(0, 3, 1, 2), order="C")  # chemist ordering
-
-        # Solve for ground state with respect to optimized integrals
-        myci = fci.selected_ci.SelectedCI()
-        myci = fci.addons.fix_spin_(myci, ss=spin_sq)
-        e_qsci, amplitudes = fci.selected_ci.kernel_fixed_space(
-            myci,
-            hcore_rot,
-            eri_rot_chem,
-            norb,
-            (num_up, num_dn),
-            ci_strs,
-            **kwargs,
-        )
-
-        # Generate the one and two-body reduced density matrices from latest wavefunction amplitudes
-        dm1, dm2_chem = myci.make_rdm12(amplitudes, norb, (num_up, num_dn))
-        dm2 = np.asarray(dm2_chem.transpose(0, 2, 3, 1), order="C")
-        dm1a, dm1b = myci.make_rdm1s(amplitudes, norb, (num_up, num_dn))
-        avg_occupancy = (np.diagonal(dm1a), np.diagonal(dm1b))
-
-        # TODO: Expose the momentum parameter as an input option
-        # Optimize the basis rotations
-        _optimize_orbitals_sci(
-            k_flat, learning_rate, 0.9, num_steps_grad, dm1, dm2, hcore, eri_phys
-        )
-
-    return e_qsci, k_flat, avg_occupancy
-
-
-@deprecate_func(**_ORBITAL_OPTIMIZATION_DEPRECATION)
-def rotate_integrals(
-    hcore: np.ndarray, eri: np.ndarray, k_flat: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    r"""Perform a similarity transform on the integrals.
-
-    The transformation is described as:
-
-    .. math::
-
-       \hat{\widetilde{H}} = \hat{U^{\dagger}}(k)\hat{H}\hat{U}(k)
-
-    For more information on how :math:`\hat{U}` and :math:`\hat{U^{\dagger}}` are generated from ``k_flat``
-    and applied to the one- and two-body integrals, refer to `Sec. II A 4 <https://arxiv.org/pdf/2405.05068>`_.
-
-    Args:
-        hcore: Core Hamiltonian matrix representing single-electron integrals
-        eri: Electronic repulsion integrals representing two-electron integrals
-        k_flat: 1D array defining the orbital transform, ``K``. The array should specify the upper
-            triangle of the anti-symmetric transform operator in row-major order, excluding the diagonal.
-
-    Returns:
-        - The rotated core Hamiltonian matrix
-        - The rotated ERI matrix
-
-    """
-    norb = hcore.shape[0]
-    num_params = (norb**2 - norb) // 2
-    if len(k_flat) != num_params:
-        raise ValueError(
-            f"k_flat must specify the upper triangle of the transform matrix. k_flat length is {len(k_flat)}. "
-            f"Expected {num_params}."
-        )
-    K = _antisymmetric_matrix_from_upper_tri(k_flat, norb)
-    U = LA.expm(K)
-    hcore_rot = np.matmul(np.transpose(U), np.matmul(hcore, U))
-    eri_rot = np.einsum("pqrs, pi, qj, rk, sl->ijkl", eri, U, U, U, U, optimize=True)
-
-    return np.array(hcore_rot), np.array(eri_rot)
-
-
 def bitstring_matrix_to_ci_strs(
     bitstring_matrix: np.ndarray, open_shell: bool = False
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -1620,6 +1565,11 @@ def bitstring_matrix_to_ci_strs(
     Returns:
         A length-2 tuple of determinant lists representing the right (spin-up) and left (spin-down)
         halves of the bitstrings, respectively.
+
+        The dtype follows :func:`~qiskit_sqd.counts.bitstring_matrix_to_integers`
+        and depends on the number of spatial orbitals, which is half the width of
+        ``bitstring_matrix``: ``int64`` below 64 orbitals, and an object array of
+        Python ints from 64 on. The conversion itself is exact at any width.
 
     """
     norb = bitstring_matrix.shape[1] // 2
@@ -1659,17 +1609,6 @@ def enlarge_batch_from_transitions(
     return np.array(bitstring_matrix_augmented)
 
 
-def _antisymmetric_matrix_from_upper_tri(k_flat: np.ndarray, k_dim: int) -> Array:
-    """Create an anti-symmetric matrix given the upper triangle."""
-    K = jnp.zeros((k_dim, k_dim))
-    upper_indices = jnp.triu_indices(k_dim, k=1)
-    lower_indices = jnp.tril_indices(k_dim, k=-1)
-    K = K.at[upper_indices].set(k_flat)
-    K = K.at[lower_indices].set(-k_flat)
-
-    return K
-
-
 def _check_ci_strs(
     ci_strs: tuple[np.ndarray, np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -1693,52 +1632,6 @@ def _check_ci_strs(
             )
 
     return np.sort(np.unique(addr_up)), np.sort(np.unique(addr_dn))
-
-
-def _optimize_orbitals_sci(
-    k_flat: np.ndarray,
-    learning_rate: float,
-    momentum: float,
-    num_steps: int,
-    dm1: np.ndarray,
-    dm2: np.ndarray,
-    hcore: np.ndarray,
-    eri: np.ndarray,
-) -> None:
-    """Optimize orbital rotation parameters in-place using gradient descent.
-
-    This procedure is described in `Sec. II A 4 <https://arxiv.org/pdf/2405.05068>`_.
-    """
-    prev_update = np.zeros(len(k_flat))
-    for _ in range(num_steps):
-        grad = _SCISCF_Energy_contract_grad(dm1, dm2, hcore, eri, k_flat)
-        prev_update = learning_rate * grad + momentum * prev_update
-        k_flat -= prev_update
-
-
-def _SCISCF_Energy_contract(
-    dm1: np.ndarray,
-    dm2: np.ndarray,
-    hcore: np.ndarray,
-    eri: np.ndarray,
-    k_flat: np.ndarray,
-) -> Array:
-    """Calculate gradient.
-
-    The gradient can be calculated by contracting the bare one and two-body
-    reduced density matrices with the gradients of the of the one and two-body
-    integrals with respect to the rotation parameters, ``k_flat``.
-    """
-    K = _antisymmetric_matrix_from_upper_tri(k_flat, hcore.shape[0])
-    U = expm(K)
-    hcore_rot = jnp.matmul(jnp.transpose(U), jnp.matmul(hcore, U))
-    eri_rot = jnp.einsum("pqrs, pi, qj, rk, sl->ijkl", eri, U, U, U, U)
-    grad = jnp.sum(dm1 * hcore_rot) + jnp.sum(dm2 * eri_rot / 2.0)
-
-    return grad
-
-
-_SCISCF_Energy_contract_grad = jit(grad(_SCISCF_Energy_contract, argnums=4))
 
 
 def _apply_excitation_single(

@@ -16,16 +16,18 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from qiskit_addon_sqd.counts import generate_bit_array_uniform
-from qiskit_addon_sqd.fermion import (
+from qiskit.primitives import BitArray
+from qiskit_sqd.counts import generate_bit_array_uniform
+from qiskit_sqd.fermion import (
     SCIResult,
+    SCIState,
     StandardPolicy,
     SubspacePolicy,
     diagonalize_fermionic_hamiltonian,
     solve_sci_batch,
 )
-from qiskit_addon_sqd.subsampling import partition_subsample
-from qiskit_addon_sqd.trim import TrimPolicy
+from qiskit_sqd.subsampling import partition_subsample
+from qiskit_sqd.trim import TrimPolicy
 
 
 def _hubbard_integrals(norb: int, u: float = 2.0):
@@ -74,11 +76,12 @@ def test_trim_policy_partitions_its_batches():
     original = partition_subsample
 
     def spy_partition(*args, **kwargs):
-        batches = original(*args, **kwargs)
+        result = original(*args, **kwargs)
+        batches = result[0] if kwargs.get("return_probabilities") else result
         seen.extend(batches)
-        return batches
+        return result
 
-    import qiskit_addon_sqd.trim as trim_module
+    import qiskit_sqd.trim as trim_module
 
     trim_module.partition_subsample = spy_partition
     try:
@@ -98,6 +101,39 @@ def test_trim_policy_partitions_its_batches():
     assert seen, "TrimPolicy should draw its batches with partition_subsample"
     rows = [tuple(bitstring) for batch in seen for bitstring in batch]
     assert len(rows) == len(set(rows)), "the batches should share no bitstring"
+
+
+def test_both_rounds_pass_sorted_ci_strings():
+    """Each round's CI strings are sorted, including the merged subspace.
+
+    The merged subspace is assembled from the surviving batches with their order
+    preserved rather than by sorting, so the second round exercises a different path
+    into the solver than the first.
+    """
+    norb, nelec = 6, (3, 3)
+    one_body, two_body = _hubbard_integrals(norb)
+    seen: list[tuple[np.ndarray, np.ndarray]] = []
+
+    def spy(ci_strings, *args, **kwargs):
+        seen.extend(ci_strings)
+        return solve_sci_batch(ci_strings, *args, **kwargs)
+
+    _run(
+        one_body,
+        two_body,
+        policy=TrimPolicy(trim_ratio=0.5),
+        seed=31,
+        spy=spy,
+        samples_per_batch=20,
+        nelec=nelec,
+        num_batches=3,
+        max_iterations=1,
+    )
+
+    assert len(seen) > 3, "both the screening round and the merged round should be seen"
+    for strings_a, strings_b in seen:
+        np.testing.assert_array_equal(strings_a, np.sort(strings_a))
+        np.testing.assert_array_equal(strings_b, np.sort(strings_b))
 
 
 def test_screening_round_passes_every_batch_in_one_call():
@@ -291,6 +327,62 @@ def test_trim_policy_requires_a_state_or_carryover():
         TrimPolicy().refine([result], 0)
 
 
+def _batch_result(weights: dict[int, float], norb: int, nelec: tuple[int, int]) -> SCIResult:
+    """A batch's result in which each CI string carries the given marginal weight.
+
+    The same strings make up both spin sectors, and the state is diagonal, so a string's
+    weight is the same in either sector. Callers list the strings from highest weight to
+    lowest for readability; the order is not used.
+    """
+    strings = np.array(sorted(weights))
+    amplitudes = np.diag(np.sqrt([weights[s] for s in strings]))
+    return SCIResult(
+        energy=0.0,
+        sci_state=SCIState(amplitudes, strings, strings, norb=norb, nelec=nelec),
+        orbital_occupancies=(np.zeros(norb), np.zeros(norb)),
+    )
+
+
+def test_merge_interleaves_batches():
+    """Each batch's best string comes first, then each batch's second best, and so on.
+
+    The loop truncates the merged list to max_dim by keeping a prefix, so this order makes
+    the truncation drop the weakest strings of every batch rather than whole batches.
+    """
+    norb, nelec = 6, (3, 3)
+    first = _batch_result({0b000111: 0.6, 0b001011: 0.3, 0b001101: 0.1}, norb, nelec)
+    second = _batch_result({0b010101: 0.7, 0b010110: 0.2, 0b010011: 0.1}, norb, nelec)
+    ((alpha, beta),) = TrimPolicy(trim_ratio=1.0).refine([first, second], 0)
+    expected = [0b000111, 0b010101, 0b001011, 0b010110, 0b001101, 0b010011]
+    np.testing.assert_array_equal(alpha, expected)
+    np.testing.assert_array_equal(beta, expected)
+
+
+def test_merge_continues_past_a_shorter_batch():
+    """Once a batch runs out of strings, the longer batches continue in order."""
+    norb, nelec = 6, (3, 3)
+    short = _batch_result({0b000111: 0.6, 0b001011: 0.4}, norb, nelec)
+    long = _batch_result({0b010101: 0.4, 0b010110: 0.3, 0b010011: 0.2, 0b011001: 0.1}, norb, nelec)
+    ((alpha, beta),) = TrimPolicy(trim_ratio=1.0).refine([short, long], 0)
+    expected = [0b000111, 0b010101, 0b001011, 0b010110, 0b010011, 0b011001]
+    np.testing.assert_array_equal(alpha, expected)
+    np.testing.assert_array_equal(beta, expected)
+
+
+def test_merge_places_a_shared_string_at_its_earliest_position():
+    """A string in several batches appears once, at the earliest of its positions.
+
+    Here 0b001101 comes last in the first batch but first in the second.
+    """
+    norb, nelec = 6, (3, 3)
+    first = _batch_result({0b000111: 0.6, 0b001011: 0.3, 0b001101: 0.1}, norb, nelec)
+    second = _batch_result({0b001101: 0.7, 0b010011: 0.2, 0b010101: 0.1}, norb, nelec)
+    ((alpha, beta),) = TrimPolicy(trim_ratio=1.0).refine([first, second], 0)
+    expected = [0b000111, 0b001101, 0b001011, 0b010011, 0b010101]
+    np.testing.assert_array_equal(alpha, expected)
+    np.testing.assert_array_equal(beta, expected)
+
+
 @pytest.mark.parametrize(
     "kwargs, match",
     [
@@ -351,3 +443,109 @@ def test_merged_subspace_is_spin_symmetric():
     )
 
     assert not violations, f"subspaces with unequal spin sectors: {violations}"
+
+
+def test_trim_policy_ranks_by_sample_frequency():
+    """TrimPolicy respects sample frequency when truncating to max_dim (#396)."""
+    norb, nelec = 4, (1, 1)
+    rng = np.random.default_rng(0)
+    h1 = rng.normal(size=(norb, norb))
+    h1 = h1 + h1.T
+    h2 = np.zeros((norb,) * 4)
+
+    def bs(a, b):
+        return format(b, f"0{norb}b") + format(a, f"0{norb}b")
+
+    counts = {
+        bs(0b0001, 0b0001): 9000,
+        bs(0b0010, 0b0001): 10,
+        bs(0b0010, 0b0010): 10,
+        bs(0b0010, 0b0100): 10,
+    }
+    bit_array = BitArray.from_counts(counts, num_bits=2 * norb)
+
+    result = diagonalize_fermionic_hamiltonian(
+        h1,
+        h2,
+        bit_array,
+        samples_per_batch=100,
+        norb=norb,
+        nelec=nelec,
+        max_iterations=1,
+        max_dim=(1, 3),
+        seed=0,
+        policy=TrimPolicy(),
+    )
+    assert [int(x) for x in result.sci_state.ci_strs_a] == [1]
+
+
+def test_trim_policy_rejects_fewer_bitstrings_than_batches():
+    """With fewer bitstrings than batches, some batch would be empty, so it raises (#450).
+
+    The pool is dealt round-robin, so three bitstrings among five batches would leave two
+    of them empty. On the first iteration there is no carryover to fill them, and the
+    solver used to receive empty subspaces and fail inside PySCF. The error has to come
+    before any diagonalization, and only when a batch would actually be empty.
+    """
+    norb, nelec = 4, (2, 2)
+    one_body, two_body = _hubbard_integrals(norb)
+    # The right half of each key holds the alpha occupations.
+    counts = {"00110011": 90, "00110101": 6, "01010011": 4}
+    bit_array = BitArray.from_counts(counts, num_bits=2 * norb)
+    calls: list[int] = []
+
+    def spy(ci_strings, *args, **kwargs):
+        calls.append(len(ci_strings))
+        return solve_sci_batch(ci_strings, *args, **kwargs)
+
+    def run(num_batches):
+        return diagonalize_fermionic_hamiltonian(
+            one_body,
+            two_body,
+            bit_array,
+            samples_per_batch=10,
+            norb=norb,
+            nelec=nelec,
+            num_batches=num_batches,
+            max_iterations=2,
+            policy=TrimPolicy(),
+            sci_solver=spy,
+            seed=0,
+        )
+
+    with pytest.raises(ValueError, match=r"has 3 bitstrings to divide among num_batches=5"):
+        run(num_batches=5)
+    assert not calls, "the error should come before any diagonalization"
+
+    # One bitstring per batch is enough.
+    result = run(num_batches=3)
+    assert np.isfinite(result.energy)
+    assert calls[0] == 3
+
+
+def test_trim_policy_with_no_bitstrings_suggests_no_remedy():
+    """With no bitstrings at all, the error does not suggest a num_batches that cannot work.
+
+    This is reachable only through ``initial_occupancies``, which skips the up-front check
+    for valid samples, with an empty bit array. Lowering num_batches to zero is not
+    allowed, and StandardPolicy has nothing to draw from either.
+    """
+    norb, nelec = 4, (2, 2)
+    one_body, two_body = _hubbard_integrals(norb)
+    occupancies = (np.array([1.0, 1.0, 0.0, 0.0]), np.array([1.0, 1.0, 0.0, 0.0]))
+
+    with pytest.raises(ValueError, match=r"has 0 bitstrings") as excinfo:
+        diagonalize_fermionic_hamiltonian(
+            one_body,
+            two_body,
+            np.zeros((0, 2 * norb), dtype=bool),
+            samples_per_batch=10,
+            norb=norb,
+            nelec=nelec,
+            num_batches=3,
+            policy=TrimPolicy(),
+            initial_occupancies=occupancies,
+            seed=0,
+        )
+    assert "Lower num_batches" not in str(excinfo.value)
+    assert "StandardPolicy" not in str(excinfo.value)
