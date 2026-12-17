@@ -370,4 +370,3 @@ def _bitstring_correcting(
         end_idx += partition_size
 
     return bit_array
-

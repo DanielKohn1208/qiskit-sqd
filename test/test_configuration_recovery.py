@@ -103,7 +103,6 @@ class TestConfigurationRecovery(unittest.TestCase):
             assert (
                 e_info.value.args[0]
                 == "The numbers of electrons must be specified as non-negative integers."
-
             )
         with self.subTest("Mismatched probabilities length."):
             bs_mat = np.array([[True, False, True, False], [False, True, False, True]])
@@ -170,6 +169,7 @@ class TestConfigurationRecovery(unittest.TestCase):
                 e_info.value.args[0]
                 == "The numbers of electrons must be specified as a non-negative integer."
             )
+
 
 # The public layout: the left half of each row is beta (spin-down), the right half
 # is alpha (spin-up), and orbital 0 of each half is its rightmost column.
